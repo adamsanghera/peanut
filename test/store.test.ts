@@ -361,3 +361,27 @@ test("a thread view carries the anchor it was pinned with", async () => {
   assert.deepEqual(Object.keys(store.thread(id).thread.anchor).sort(), ["blockSha", "ordinal", "start"]);
   assert.equal(store.thread(id).thread.anchor.start, 15);
 });
+
+test("several processes opening a store that does not exist yet all get it", async () => {
+  const { spawn } = await import("node:child_process");
+  const index = new URL("../src/index.ts", import.meta.url).href;
+  // Each child loads peanut first, then waits for one shared moment, so their opens collide instead of trickling in as their imports finish.
+  const child = `import { openStore, Registry } from ${JSON.stringify(index)};
+    while (Date.now() < Number(process.argv[2]));
+    try { (await openStore({ registry: new Registry(), dir: process.argv[1] })).close(); console.log("ok"); }
+    catch (err) { console.log(err.message); }`;
+  const open = (dir: string, at: number) =>
+    new Promise<string>((resolve) => {
+      let out = "";
+      const p = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--input-type=module", "-e", child, dir, String(at)]);
+      p.stdout.on("data", (chunk) => (out += chunk));
+      p.on("close", () => resolve(out.trim()));
+    });
+  // Opened together, a fresh file's switch to WAL failed in some process most rounds.
+  for (let round = 0; round < 5; round++) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "peanut-race-"));
+    const at = Date.now() + 400;
+    const results = await Promise.all(Array.from({ length: 8 }, () => open(dir, at)));
+    assert.deepEqual(results.filter((r) => r !== "ok"), [], `round ${round}`);
+  }
+});

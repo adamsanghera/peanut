@@ -45,6 +45,8 @@ import type {
 
 export const STORE_FILE = "peanut.sqlite3";
 const BUSY_TIMEOUT_MS = 5000;
+// How long to wait between tries at switching a store to WAL while another process holds its lock.
+const WAL_RETRY_MS = 10;
 
 export const STATUS_LABELS: Record<Status, string> = { open: "open", suggested: "suggested resolved", resolved: "resolved" };
 
@@ -157,10 +159,31 @@ export async function openStore({ registry, dir }: { registry: Registry; dir: st
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(path.join(dir, STORE_FILE));
   db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
-  db.exec("PRAGMA journal_mode = WAL");
+  useWal(db);
   migrate(db, registry);
   db.exec("PRAGMA foreign_keys = ON");
   return new Store(db, registry);
+}
+
+/**
+ * Switches the store to WAL. Turning a new file to WAL takes an exclusive
+ * lock and, unlike other statements, fails at once instead of waiting out
+ * busy_timeout when another process holds it, which happens when several
+ * open a store that does not exist yet. So it retries, for as long as
+ * busy_timeout would have waited; by then another process has usually
+ * switched the file, and the retry finds it in WAL already.
+ */
+function useWal(db: DatabaseSync): void {
+  const deadline = Date.now() + BUSY_TIMEOUT_MS;
+  for (;;) {
+    try {
+      db.exec("PRAGMA journal_mode = WAL");
+      return;
+    } catch (err) {
+      if (!/database is locked|SQLITE_BUSY/i.test((err as Error).message) || Date.now() > deadline) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, WAL_RETRY_MS);
+    }
+  }
 }
 
 export class Store {
