@@ -374,6 +374,27 @@ test("an app's own writes move the change token and notify, and roll back on a t
   assert.equal(notified, 1);
 });
 
+test("thread writes inside write() land together: one notification, or none on a throw", async () => {
+  const { pages, store } = await setup();
+  pages.set("a/plan.md", PLAN);
+  let notified = 0;
+  store.onWrite(() => notified++);
+  const [first, second] = store.write(() => [comment(store), comment(store, { body: "And this?" })]);
+  assert.equal(notified, 1, "listeners hear once, after both commit");
+  assert.equal(store.threadsAt("notes.page", "a/plan.md")?.threads.length, 2);
+
+  assert.throws(() =>
+    store.write(() => {
+      store.reply(first, "More.", HUMAN);
+      store.reply(second, "Not this.", AGENT, { pending: true });
+    }),
+  );
+  assert.equal(store.thread(first).thread.messages.length, 1, "the reply before the throw rolled back too");
+  assert.equal(notified, 1);
+  comment(store);
+  assert.equal(notified, 2, "a write after a rollback still commits on its own");
+});
+
 test("a thread view carries the anchor it was pinned with", async () => {
   const { pages, store } = await setup();
   pages.set("a/plan.md", PLAN);

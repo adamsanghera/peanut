@@ -194,6 +194,7 @@ export class Store {
   #db: DatabaseSync;
   #registry: Registry;
   #writes = 0;
+  #depth = 0;
   #listeners = new Set<() => void>();
 
   constructor(db: DatabaseSync, registry: Registry) {
@@ -214,7 +215,8 @@ export class Store {
    * Runs `fn` under the write lock, for an app's writes to its own tables
    * (diffview's viewed marks, say). It counts as a write: the change token
    * moves and onWrite() listeners hear about it once it commits. A throw
-   * rolls back everything `fn` did.
+   * rolls back everything `fn` did, including any thread or message writes
+   * it made through this store, so several of those can land as one.
    */
   write<T>(fn: (db: DatabaseSync) => T): T {
     return this.#transaction(() => {
@@ -522,13 +524,18 @@ export class Store {
     return this.#db.prepare(sql).run(...params).changes;
   }
 
-  /** Runs `fn` under the write lock. Listeners hear about its writes only after they commit. */
+  /**
+   * Runs `fn` under the write lock. Listeners hear about its writes only
+   * after they commit. A call inside another (an app's write() calling
+   * reply(), say) joins the outer one, which commits or rolls back the lot.
+   */
   #transaction<T>(fn: () => T): T {
+    if (this.#depth > 0) return this.#nested(fn);
     const before = this.#writes;
     this.#db.exec("BEGIN IMMEDIATE");
     let result: T;
     try {
-      result = fn();
+      result = this.#nested(fn);
       this.#db.exec("COMMIT");
     } catch (err) {
       this.#db.exec("ROLLBACK");
@@ -537,6 +544,15 @@ export class Store {
     }
     if (this.#writes !== before) for (const listener of this.#listeners) listener();
     return result;
+  }
+
+  #nested<T>(fn: () => T): T {
+    this.#depth++;
+    try {
+      return fn();
+    } finally {
+      this.#depth--;
+    }
   }
 
   #setStatus(threadId: number, status: Status, author: Author, body: string | undefined, { pending }: { pending: boolean }): void {
